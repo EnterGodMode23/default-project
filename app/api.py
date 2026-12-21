@@ -1,0 +1,89 @@
+from fastapi import APIRouter, Depends, Query, Request, Response
+
+from app import auth, db, service
+from app.schemas import EventCreate, MemoryCreate, MemoryUpdate
+
+router = APIRouter(prefix="/v1")
+
+
+def get_conn(request: Request):
+    with db.open_db(request.app.state.db_path) as conn:
+        yield conn
+
+
+def get_client(request: Request, conn=Depends(get_conn)) -> auth.Client:
+    return auth.authenticate(conn, request.headers.get("authorization"))
+
+
+@router.post("/memories", status_code=201)
+def create_memory(
+    body: MemoryCreate,
+    client: auth.Client = Depends(get_client),
+    conn=Depends(get_conn),
+):
+    return service.save_memory(
+        conn, client, text=body.text, area=body.area, type=body.type, source=body.source
+    )
+
+
+@router.get("/memories")
+def list_memories(
+    q: str | None = None,
+    area: str | None = None,
+    type: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+    client: auth.Client = Depends(get_client),
+    conn=Depends(get_conn),
+):
+    return service.search_memory(
+        conn, client, q=q, area=area, type=type, limit=limit, offset=offset
+    )
+
+
+@router.patch("/memories/{memory_id}")
+def patch_memory(
+    memory_id: int,
+    body: MemoryUpdate,
+    client: auth.Client = Depends(get_client),
+    conn=Depends(get_conn),
+):
+    fields = body.model_dump(exclude_unset=True)
+    return service.update_memory(conn, client, memory_id, **fields)
+
+
+@router.post("/events", status_code=201)
+def create_event(
+    body: EventCreate,
+    response: Response,
+    client: auth.Client = Depends(get_client),
+    conn=Depends(get_conn),
+):
+    event, created = service.add_event(
+        conn,
+        client,
+        project=body.project,
+        type=body.type,
+        data=body.data,
+        occurred_at=body.occurred_at,
+        idempotency_key=body.idempotency_key,
+    )
+    if not created:
+        response.status_code = 200
+    return event
+
+
+@router.get("/events")
+def list_events(
+    project: str,
+    type: str | None = None,
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    client: auth.Client = Depends(get_client),
+    conn=Depends(get_conn),
+):
+    return service.get_events(
+        conn, client, project=project, type=type, from_=from_, to=to, limit=limit, offset=offset
+    )
