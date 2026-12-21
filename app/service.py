@@ -1,3 +1,5 @@
+import json
+import re
 from datetime import datetime, timezone
 
 from app import auth
@@ -6,9 +8,12 @@ from app.errors import AppError
 MEMORY_TYPES = ("fact", "decision", "note")
 MAX_TEXT = 65536
 MAX_SOURCE = 128
+MAX_DATA_BYTES = 65536
+IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 MEMORY_COLUMNS = "m.id, m.text, m.area, m.type, m.source, m.created_at, m.updated_at"
 MEMORY_SELECT = f"SELECT {MEMORY_COLUMNS} FROM memories m"
+EVENT_COLUMNS = "id, project, type, occurred_at, data, source, created_at"
 
 
 def now_utc() -> str:
@@ -175,3 +180,99 @@ def update_memory(
     conn.execute(f"UPDATE memories SET {assignments} WHERE id = ?", (*fields.values(), memory_id))
     updated = conn.execute(MEMORY_SELECT + " WHERE m.id = ?", (memory_id,)).fetchone()
     return dict(updated)
+
+
+def _validate_data(data) -> str:
+    if not isinstance(data, dict):
+        raise _invalid("data must be a JSON object")
+    try:
+        serialized = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as e:
+        raise _invalid("data must be JSON-serializable") from e
+    if len(serialized.encode("utf-8")) > MAX_DATA_BYTES:
+        raise _invalid(f"data must be at most {MAX_DATA_BYTES} bytes")
+    return serialized
+
+
+def _event_from_row(row) -> dict:
+    event = dict(row)
+    event["data"] = json.loads(event["data"])
+    return event
+
+
+def add_event(
+    conn,
+    client,
+    *,
+    project: str,
+    type: str,
+    data: dict,
+    occurred_at: str | None = None,
+    idempotency_key: str | None = None,
+) -> tuple[dict, bool]:
+    auth.validate_slug(project, "project")
+    auth.validate_slug(type, "type")
+    serialized = _validate_data(data)
+    occurred = now_utc() if occurred_at is None else parse_utc(occurred_at)
+    if idempotency_key is not None and (
+        not isinstance(idempotency_key, str) or not IDEMPOTENCY_KEY_RE.fullmatch(idempotency_key)
+    ):
+        raise _invalid("idempotency_key must match [A-Za-z0-9._:-]{1,128}")
+    if not client.allows("events_write", project):
+        raise _forbidden(f"no events_write access to project {project!r}")
+
+    if idempotency_key is not None:
+        row = conn.execute(
+            f"SELECT {EVENT_COLUMNS} FROM events WHERE project = ? AND idempotency_key = ?",
+            (project, idempotency_key),
+        ).fetchone()
+        if row is not None:
+            return _event_from_row(row), False
+
+    cur = conn.execute(
+        "INSERT INTO events(project, type, occurred_at, data, source, created_at, idempotency_key) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (project, type, occurred, serialized, client.name, now_utc(), idempotency_key),
+    )
+    row = conn.execute(f"SELECT {EVENT_COLUMNS} FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return _event_from_row(row), True
+
+
+def get_events(
+    conn,
+    client,
+    *,
+    project: str,
+    type: str | None = None,
+    from_: str | None = None,
+    to: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict:
+    auth.validate_slug(project, "project")
+    if type is not None:
+        auth.validate_slug(type, "type")
+    from_norm = parse_utc(from_) if from_ is not None else None
+    to_norm = parse_utc(to) if to is not None else None
+    _validate_limit_offset(limit, offset, 500)
+    if not client.allows("events_read", project):
+        raise _forbidden(f"no events_read access to project {project!r}")
+
+    clauses = ["project = ?"]
+    params: list = [project]
+    if type is not None:
+        clauses.append("type = ?")
+        params.append(type)
+    if from_norm is not None:
+        clauses.append("occurred_at >= ?")
+        params.append(from_norm)
+    if to_norm is not None:
+        clauses.append("occurred_at < ?")
+        params.append(to_norm)
+    params.extend([limit, offset])
+    rows = conn.execute(
+        f"SELECT {EVENT_COLUMNS} FROM events WHERE {' AND '.join(clauses)} "
+        "ORDER BY occurred_at ASC, id ASC LIMIT ? OFFSET ?",
+        params,
+    ).fetchall()
+    return {"items": [_event_from_row(row) for row in rows], "limit": limit, "offset": offset}
