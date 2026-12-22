@@ -64,7 +64,8 @@ CREATE UNIQUE INDEX events_project_idem ON events(project, idempotency_key);
 
 @contextmanager
 def open_db(path) -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(str(path), timeout=5.0)
+    # check_same_thread=False: FastAPI runs sync dependencies and handlers in different threadpool threads
+    conn = sqlite3.connect(str(path), timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")

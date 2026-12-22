@@ -21,9 +21,12 @@ def create_memory(
     client: auth.Client = Depends(get_client),
     conn=Depends(get_conn),
 ):
-    return service.save_memory(
+    memory = service.save_memory(
         conn, client, text=body.text, area=body.area, type=body.type, source=body.source
     )
+    # commit before the response is sent: yield-dependency teardown runs after it
+    conn.commit()
+    return memory
 
 
 @router.get("/memories")
@@ -49,7 +52,9 @@ def patch_memory(
     conn=Depends(get_conn),
 ):
     fields = body.model_dump(exclude_unset=True)
-    return service.update_memory(conn, client, memory_id, **fields)
+    memory = service.update_memory(conn, client, memory_id, **fields)
+    conn.commit()
+    return memory
 
 
 @router.post("/events", status_code=201)
@@ -68,6 +73,7 @@ def create_event(
         occurred_at=body.occurred_at,
         idempotency_key=body.idempotency_key,
     )
+    conn.commit()
     if not created:
         response.status_code = 200
     return event
