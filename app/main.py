@@ -1,3 +1,4 @@
+import json
 import os
 from contextlib import asynccontextmanager
 
@@ -17,6 +18,65 @@ def _error_response(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": {"code": code, "message": message}})
 
 
+class BodyLimitMiddleware:
+    """Limit the actual request body bytes, so chunked requests cannot bypass Content-Length."""
+
+    def __init__(self, app, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body = message.get("body", b"")
+            size += len(body)
+            if size > self.max_bytes:
+                await self._reject(send)
+                return
+            chunks.append(body)
+            if not message.get("more_body", False):
+                break
+        full_body = b"".join(chunks)
+        replayed = False
+
+        async def replay():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": full_body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+    async def _reject(self, send):
+        payload = json.dumps(
+            {
+                "error": {
+                    "code": "payload_too_large",
+                    "message": f"request body must be at most {self.max_bytes} bytes",
+                }
+            }
+        ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload})
+
+
 def create_app(db_path: str | None = None) -> FastAPI:
     path = db_path or os.environ.get("MEMORY_DB") or db.DEFAULT_DB_PATH
     db.init_db(path)
@@ -27,7 +87,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
         async with mcp.session_manager.run():
             yield
 
-    app = FastAPI(title="memory", lifespan=lifespan)
+    app = FastAPI(
+        title="memory",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.db_path = path
 
     @app.exception_handler(AppError)
@@ -58,22 +124,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 return _error_response(e.status, e.code, e.message)
         return await call_next(request)
 
-    @app.middleware("http")
-    async def limit_body_size(request: Request, call_next):
-        content_length = request.headers.get("content-length")
-        if content_length is not None:
-            try:
-                too_big = int(content_length) > MAX_BODY_BYTES
-            except ValueError:
-                too_big = False
-            if too_big:
-                return _error_response(
-                    413,
-                    "payload_too_large",
-                    f"request body must be at most {MAX_BODY_BYTES} bytes",
-                )
-        return await call_next(request)
-
     @app.get("/healthz")
     def healthz():
         return {"status": "ok"}
@@ -89,4 +139,5 @@ def create_app(db_path: str | None = None) -> FastAPI:
             transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         ),
     )
+    app.add_middleware(BodyLimitMiddleware, max_bytes=MAX_BODY_BYTES)
     return app

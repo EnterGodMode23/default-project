@@ -1,5 +1,6 @@
 import json
 import re
+import sqlite3
 from datetime import datetime, timezone
 
 from app import auth
@@ -10,6 +11,7 @@ MAX_TEXT = 65536
 MAX_SOURCE = 128
 MAX_DATA_BYTES = 65536
 IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+MAX_SQLITE_INT = 2**63 - 1
 
 MEMORY_COLUMNS = "m.id, m.text, m.area, m.type, m.source, m.created_at, m.updated_at"
 MEMORY_SELECT = f"SELECT {MEMORY_COLUMNS} FROM memories m"
@@ -29,7 +31,11 @@ def parse_utc(value: str) -> str:
         raise AppError(422, "validation_error", "timestamp must be ISO 8601") from e
     if parsed.tzinfo is None:
         raise AppError(422, "validation_error", "timestamp must include a timezone offset")
-    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    try:
+        utc = parsed.astimezone(timezone.utc)
+    except OverflowError as e:
+        raise AppError(422, "validation_error", "timestamp is out of range") from e
+    return utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _invalid(message: str) -> AppError:
@@ -65,7 +71,7 @@ def _validate_source(source, client) -> str:
 def _validate_limit_offset(limit, offset, max_limit: int) -> None:
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= max_limit:
         raise _invalid(f"limit must be an integer between 1 and {max_limit}")
-    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+    if not isinstance(offset, int) or isinstance(offset, bool) or not 0 <= offset <= MAX_SQLITE_INT:
         raise _invalid("offset must be a non-negative integer")
 
 
@@ -167,7 +173,9 @@ def update_memory(
     if not fields:
         raise _invalid("at least one of text, area, type must be provided")
 
-    row = conn.execute(MEMORY_SELECT + " WHERE m.id = ?", (memory_id,)).fetchone()
+    row = None
+    if -MAX_SQLITE_INT <= memory_id <= MAX_SQLITE_INT:
+        row = conn.execute(MEMORY_SELECT + " WHERE m.id = ?", (memory_id,)).fetchone()
     if row is None:
         raise AppError(404, "not_found", f"memory {memory_id} not found")
     if not client.allows("memory_write", row["area"]):
@@ -229,11 +237,23 @@ def add_event(
         if row is not None:
             return _event_from_row(row), False
 
-    cur = conn.execute(
-        "INSERT INTO events(project, type, occurred_at, data, source, created_at, idempotency_key) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (project, type, occurred, serialized, client.name, now_utc(), idempotency_key),
-    )
+    try:
+        cur = conn.execute(
+            "INSERT INTO events(project, type, occurred_at, data, source, created_at, idempotency_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (project, type, occurred, serialized, client.name, now_utc(), idempotency_key),
+        )
+    except sqlite3.IntegrityError:
+        if idempotency_key is None:
+            raise
+        # concurrent request with the same key won the insert; return its event
+        row = conn.execute(
+            f"SELECT {EVENT_COLUMNS} FROM events WHERE project = ? AND idempotency_key = ?",
+            (project, idempotency_key),
+        ).fetchone()
+        if row is None:
+            raise
+        return _event_from_row(row), False
     row = conn.execute(f"SELECT {EVENT_COLUMNS} FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
     return _event_from_row(row), True
 

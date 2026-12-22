@@ -193,3 +193,33 @@ def test_event_endpoints(api):
     big = {"project": "relmar", "type": "status", "data": {"blob": "x" * 1_100_000}}
     r = c.post("/v1/events", json=big, headers=api.headers["monitor"])
     assert r.status_code == 413 and error_code(r) == "payload_too_large"
+
+
+def test_chunked_body_over_limit_returns_413(api):
+    payload = b'{"text":"' + b"x" * 1_100_000 + b'","area":"inbox","type":"note"}'
+
+    def chunks():
+        for i in range(0, len(payload), 65536):
+            yield payload[i : i + 65536]
+
+    headers = {**api.headers["opencode"], "Content-Type": "application/json"}
+    r = api.client.post("/v1/memories", content=chunks(), headers=headers)
+    assert r.status_code == 413 and error_code(r) == "payload_too_large"
+
+    small = b'{"text":"chunked ok","area":"inbox","type":"note"}'
+    r = api.client.post("/v1/memories", content=iter([small]), headers=headers)
+    assert r.status_code == 201 and r.json()["text"] == "chunked ok"
+
+
+def test_edge_values_and_disabled_docs(api):
+    c = api.client
+    r = c.get("/v1/memories", params={"offset": 10**30}, headers=api.headers["opencode"])
+    assert r.status_code == 422 and error_code(r) == "validation_error"
+    r = c.patch("/v1/memories/999999999999999999999999", json={"type": "fact"}, headers=api.headers["opencode"])
+    assert r.status_code == 404 and error_code(r) == "not_found"
+    r = c.get("/v1/events", params={"project": "relmar", "from": "9999-12-31T23:59:59-05:00"}, headers=api.headers["codex"])
+    assert r.status_code == 422 and error_code(r) == "validation_error"
+    r = c.patch("/v1/memories/1", json={"text": "x", "area": None}, headers=api.headers["opencode"])
+    assert r.status_code == 422 and error_code(r) == "validation_error"
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert c.get(path).status_code == 404

@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from app import auth, db, service
@@ -150,3 +152,29 @@ def test_add_event_idempotency(path):
         assert e.value.status == 422
     ok, created = add(path, monitor, project="relmar", type="status", data={}, idempotency_key="k" * 128)
     assert created is True and ok["id"] > 0
+
+
+def test_add_event_concurrent_same_key(path):
+    monitor = client_for(path, "relmar-monitor", MONITOR)
+    for attempt in range(10):
+        key = f"race:{attempt}"
+        barrier = threading.Barrier(2)
+        results = []
+
+        def worker():
+            barrier.wait()
+            with db.open_db(path) as conn:
+                results.append(
+                    service.add_event(
+                        conn, monitor, project="relmar", type="price_observed", data={"n": attempt}, idempotency_key=key
+                    )
+                )
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(results) == 2
+        assert len({ev["id"] for ev, _ in results}) == 1
+        assert sorted(created for _, created in results) == [False, True]

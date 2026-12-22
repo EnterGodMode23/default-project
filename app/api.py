@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app import auth, db, service
+from app.errors import AppError
 from app.schemas import EventCreate, MemoryCreate, MemoryUpdate
 
 router = APIRouter(prefix="/v1")
@@ -52,6 +53,8 @@ def patch_memory(
     conn=Depends(get_conn),
 ):
     fields = body.model_dump(exclude_unset=True)
+    if any(value is None for value in fields.values()):
+        raise AppError(422, "validation_error", "fields must not be null")
     memory = service.update_memory(conn, client, memory_id, **fields)
     conn.commit()
     return memory
