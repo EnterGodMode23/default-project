@@ -1,0 +1,29 @@
+services:
+  memory:
+    build: .
+    container_name: memory
+    restart: unless-stopped
+    environment:
+      MEMORY_DB: /data/memory.db
+      MEMORY_BACKUP_DIR: /data/backups
+    volumes:
+      - /opt/memory/data:/data
+      - /opt/memory/backups:/data/backups
+    networks:
+      - remnawave-network
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  remnawave-network:
+    external: true
